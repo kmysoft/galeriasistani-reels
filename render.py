@@ -396,12 +396,23 @@ def kayan(x, y, bas, sure=0.35, dx=0, dy=0):
     return f"{x}+{dx}*(1-{e})", f"{y}+{dy}*(1-{e})"
 
 
-def sahne_klip(zemin, tur, sure, cikti, yakin, yon, katmanlar, gecici, ad):
-    """tur: 'tam' (yana kaydırma) | 'kart' (yakınlaşma). katmanlar: [(png, x, y, bas, dx, dy)] kayarak ve belirerek gelir"""
+def sahne_klip(zemin, tur, sure, cikti, yakin, yon, katmanlar, gecici, ad, video=None):
+    """tur: 'tam' (yana kaydırma) | 'kart' (yakınlaşma) | 'video' (galericinin videosundan bir bölüm).
+    video: (dosya, başlangıç, dikey, döngü). katmanlar: [(png, x, y, bas, dx, dy)] kayarak ve belirerek gelir"""
     n = max(2, int(round(sure * FPS)))
-    zp = os.path.join(gecici, f'{ad}_z.png'); zemin.save(zp)
-    girdiler = ['-loop', '1', '-framerate', str(FPS), '-t', f'{n / FPS:.3f}', '-i', zp]
-    if tur == 'tam':
+    if video:
+        dosya, ss, dikey, dongu = video
+        girdiler = (['-stream_loop', '-1'] if dongu else []) + ['-ss', f'{ss:.3f}', '-t', f'{n / FPS + 0.2:.3f}', '-i', dosya]
+    else:
+        zp = os.path.join(gecici, f'{ad}_z.png'); zemin.save(zp)
+        girdiler = ['-loop', '1', '-framerate', str(FPS), '-t', f'{n / FPS:.3f}', '-i', zp]
+    if video and dikey:
+        f = f"[0:v]fps={FPS},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,format=yuv420p[a0]"
+    elif video:
+        kw, kh = W // 4 // 2 * 2, H // 4 // 2 * 2
+        f = (f"[0:v]fps={FPS},split[va][vb];[va]scale={kw}:{kh}:force_original_aspect_ratio=increase,crop={kw}:{kh},boxblur=6:2,"
+             f"scale={W}:{H},eq=brightness=-0.13[bg];[vb]scale={W}:-2[fg];[bg][fg]overlay=0:'{H}*0.38-h/2',setsar=1,format=yuv420p[a0]")
+    elif tur == 'tam':
         ileri = f"(iw-{W})*t/{n / FPS:.3f}"
         x = ileri if yon == 0 else f"(iw-{W})-{ileri}"
         f = f"[0:v]crop={W}:{H}:x='{x}':y='(ih-{H})/2',setsar=1,format=yuv420p[a0]"
@@ -430,7 +441,7 @@ def fiyat_klip(zemin, desen, sure, cikti, kare_sayisi):
     return n / FPS
 
 
-def birlestir(klipler, sureler, gecisler, gecis, ses, toplam, cikti, muzik, rozet, altyazilar, vurgu, serit, efekt):
+def birlestir(klipler, sureler, gecisler, gecis, ses, toplam, cikti, muzik, rozet, altyazilar, vurgu, serit, efekt, ortam=None):
     """Sahneleri geçişlerle birleştirir; rozet, ilerleme çubuğu, altyazılar ve ses burada eklenir."""
     girdiler, f = [], []
     for k in klipler:
@@ -465,7 +476,7 @@ def birlestir(klipler, sureler, gecisler, gecis, ses, toplam, cikti, muzik, roze
     f.append(f"{son}format=yuv420p[v]")
     # ses: konuşma + geçiş efektleri + (varsa) müzik, konuşma sırasında müzik kısılır
     girdiler += ['-i', ses]; si = ni; ni += 1
-    f.append(f"[{si}:a]aresample=48000,adelay=400|400,loudnorm=I=-15:TP=-1.5:LRA=9,apad,atrim=0:{toplam:.3f},asplit=2[konus][anahtar]")
+    f.append(f"[{si}:a]aresample=48000,adelay=400|400,loudnorm=I=-15:TP=-1.5:LRA=9,apad,atrim=0:{toplam:.3f},asplit=3[konus][anahtar][anahtar2]")
     karisim = ['[konus]']
     if efekt and gecis_anlari:
         for j, an in enumerate(gecis_anlari):
@@ -480,19 +491,103 @@ def birlestir(klipler, sureler, gecisler, gecis, ses, toplam, cikti, muzik, roze
         karisim.append('[mzk]'); ni += 1
     else:
         f.append("[anahtar]anullsink")
+    # galericinin videosunun kendi sesi (motor, ortam): kısık; konuşurken daha da kısılır
+    if ortam:
+        etiketler = []
+        for j, w in enumerate(ortam):
+            girdiler += ['-i', w]
+            f.append(f"[{ni}:a]aresample=48000,aformat=channel_layouts=stereo[or{j}]"); etiketler.append(f'[or{j}]'); ni += 1
+        son_a = etiketler[0]
+        for j in range(1, len(etiketler)):
+            f.append(f"{son_a}{etiketler[j]}acrossfade=d={gecis}:c1=tri:c2=tri[oc{j}]"); son_a = f'[oc{j}]'
+        f.append(f"{son_a}volume=0.45,apad,atrim=0:{toplam:.3f}[ort];[ort][anahtar2]sidechaincompress=threshold=0.03:ratio=10:attack=15:release=400[ortd]")
+        karisim.append('[ortd]')
+    else:
+        f.append("[anahtar2]anullsink")
     f.append(f"{''.join(karisim)}amix=inputs={len(karisim)}:duration=first:normalize=0,atrim=0:{toplam:.3f}[a]")
     ffmpeg(girdiler + ['-filter_complex', ';'.join(f), '-map', '[v]', '-map', '[a]', '-t', f'{toplam:.3f}',
                        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-r', str(FPS),
                        '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-movflags', '+faststart', cikti])
 
 
+# ------------------------------------------------------------------ galericinin videosu (v3.94)
+
+def indir(url, yol):
+    r = urllib.request.Request(url, headers={'User-Agent': 'galeri-reels/2'})
+    with urllib.request.urlopen(r, timeout=600) as y, open(yol, 'wb') as f:
+        while True:
+            b = y.read(1 << 20)
+            if not b:
+                break
+            f.write(b)
+
+
+def video_bilgi(yol):
+    p = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration:stream=codec_type', '-of', 'json', yol], capture_output=True, text=True)
+    j = json.loads(p.stdout or '{}')
+    sure = float((j.get('format') or {}).get('duration') or 0)
+    ses = any(st.get('codec_type') == 'audio' for st in j.get('streams', []))
+    if sure <= 0.3:
+        raise RuntimeError('video okunamadı')
+    return sure, ses
+
+
+def video_kare(yol, t, cikti):
+    ffmpeg(['-ss', f'{t:.2f}', '-i', yol, '-frames:v', '1', cikti])   # ffmpeg telefonun döndürme bilgisini uygular
+    return Image.open(cikti).convert('RGB')
+
+
+def ses_bolum(dosya, ss, sure, dongu, ses_var, cikti):
+    if ses_var:
+        ffmpeg((['-stream_loop', '-1'] if dongu else []) + ['-ss', f'{ss:.3f}', '-t', f'{sure:.3f}', '-i', dosya, '-vn', '-ac', '2', '-ar', '48000',
+                '-af', f'apad,atrim=0:{sure:.3f},afade=t=in:d=0.08,afade=t=out:st={max(0, sure - 0.1):.3f}:d=0.1', cikti])
+    else:
+        sessiz(sure, cikti)
+
+
+def sessiz(sure, cikti):
+    ffmpeg(['-f', 'lavfi', '-t', f'{sure:.3f}', '-i', 'anullsrc=r=48000:cl=stereo', cikti])
+
+
+def video_bolumleri(kaynaklar, adet, uzun):
+    """Bölümleri videolara süreleriyle orantılı dağıtır; her videoda başından sonuna eşit aralıklı.
+    Döner [(kaynak_sira, başlangıç, döngü)]"""
+    top = sum(k['sure'] for k in kaynaklar)
+    pay = [max(1, round(adet * k['sure'] / top)) for k in kaynaklar]
+    while sum(pay) > adet and max(pay) > 1:
+        pay[pay.index(max(pay))] -= 1
+    while sum(pay) < adet:
+        pay[pay.index(max(pay, key=lambda x: x))] += 1
+    cikti = []
+    for i, (k, m) in enumerate(zip(kaynaklar, pay)):
+        d = k['sure']
+        if d <= uzun + 0.3:
+            for _ in range(m):
+                cikti.append((i, 0.0, d < uzun))
+        else:
+            for j in range(m):
+                cikti.append((i, (d - uzun) * (j + 0.5) / m, False))
+    return cikti
+
+
 # ------------------------------------------------------------------ ana akış
 
 def calis(is_adresi, gecici):
     is_ = json.loads(istek(is_adresi))['is']
-    fotolar = [ImageOps.exif_transpose(Image.open(io.BytesIO(istek(urllib.parse.urljoin(is_adresi, u))))).convert('RGB') for u in is_['fotolar']]
-    if len(fotolar) < 2:
-        raise RuntimeError('fotoğraf yok')
+    kaynaklar = []
+    if is_.get('kaynak') == 'video':
+        for i, u in enumerate(is_.get('videolar') or []):
+            yol = os.path.join(gecici, f'kaynak{i}.video'); indir(urllib.parse.urljoin(is_adresi, u), yol)
+            sure, ses_var = video_bilgi(yol)
+            kare = video_kare(yol, min(1.0, sure / 3), os.path.join(gecici, f'kare{i}.png'))
+            kaynaklar.append({'yol': yol, 'sure': sure, 'ses': ses_var, 'dikey': kare.height > kare.width, 'kare': kare})
+        if not kaynaklar:
+            raise RuntimeError('video yok')
+        fotolar = [k['kare'] for k in kaynaklar]
+    else:
+        fotolar = [ImageOps.exif_transpose(Image.open(io.BytesIO(istek(urllib.parse.urljoin(is_adresi, u))))).convert('RGB') for u in is_['fotolar']]
+        if len(fotolar) < 2:
+            raise RuntimeError('fotoğraf yok')
     logo = None
     if is_.get('logo'):
         try:
@@ -507,19 +602,35 @@ def calis(is_adresi, gecici):
     ses = os.path.join(gecici, 'ses.wav')
     konusma = seslendir(is_, ses)
 
-    n = len(fotolar)
     fiyat_var = bool(a.get('fiyat'))
     gecis = sb['gecis']
-    parca = n + (1 if fiyat_var else 0) + 1
     sabit = (FIYAT_SAHNE if fiyat_var else 0) + SON_KART
+    if kaynaklar:   # videodan: ~3 sn'lik bölümler; video kısaysa seslendirme kadar
+        ana_sure = konusma + 1.1 - sabit
+        n = max(2, min(9, round(ana_sure / 3.0)))
+    else:
+        n = len(fotolar)
+    parca = n + (1 if fiyat_var else 0) + 1
     toplam = max(konusma + 0.4 + 0.7, n * SAHNE_EN_AZ + sabit - (parca - 1) * gecis)
     sahne = (toplam - sabit + (parca - 1) * gecis) / n
+    bolumler = video_bolumleri(kaynaklar, n, sahne + 0.2) if kaynaklar else []
+    ortam = [] if (kaynaklar and int(is_.get('orijinal_ses', 1))) else None
     basliklar = (is_.get('basliklar') or []) + [''] * n
 
     klipler, sureler = [], []
-    for i, foto in enumerate(fotolar):
+    for i in range(n):
+        foto = fotolar[i % len(fotolar)]
+        vid = None
+        if kaynaklar:
+            ks, ss, dongu = bolumler[i]
+            k = kaynaklar[ks]
+            vid = (k['yol'], ss, k['dikey'], dongu)
+            if ortam is not None:
+                w = os.path.join(gecici, f'or{i}.wav'); ses_bolum(k['yol'], ss, sahne, dongu, k['ses'], w); ortam.append(w)
         tur = 'tam' if (i % 2 == 0 or sb['serit']) else 'kart'
-        if tur == 'tam':
+        if vid:
+            zemin = None
+        elif tur == 'tam':
             zemin = tam_zemin(foto, W, H)
             zemin = Image.blend(zemin, Image.new('RGB', zemin.size, (0, 0, 0)), 0.12)
         else:
@@ -528,14 +639,14 @@ def calis(is_adresi, gecici):
         if i == 0 and (is_.get('kanca') or '').strip():
             for j, (yol, x, y) in enumerate(kanca_pngleri(is_['kanca'].strip(), vurgu, gecici)):
                 katmanlar.append((yol, x, y, 0.15 + 0.22 * j, 0, px(60)))
-        elif basliklar[i].strip():
-            yol = os.path.join(gecici, f'etk{i}.png'); etiket_png(basliklar[i].strip(), vurgu, yol)
+        elif basliklar[i % len(basliklar)].strip() if kaynaklar else basliklar[i].strip():
+            yol = os.path.join(gecici, f'etk{i}.png'); etiket_png(basliklar[i % len(basliklar)].strip(), vurgu, yol)
             katmanlar.append((yol, px(56), px(262), 0.25, -px(80), 0))
         if i == 1 or (n == 1 and i == 0):
             for j, (yol, x, y) in enumerate(ozellik_pngleri(a.get('ozellikler') or [], vurgu, gecici)):
                 katmanlar.append((yol, x, y, 0.45 + 0.14 * j, 0, px(70)))
         cp = os.path.join(gecici, f'c{i}.mp4')
-        sureler.append(sahne_klip(zemin, tur, sahne, cp, sb['yakin'], i % 2, katmanlar, gecici, f's{i}'))
+        sureler.append(sahne_klip(zemin, tur, sahne, cp, sb['yakin'], i % 2, katmanlar, gecici, f's{i}', video=vid))
         klipler.append(cp)
 
     if fiyat_var:
@@ -546,6 +657,8 @@ def calis(is_adresi, gecici):
         cp = os.path.join(gecici, 'cfiyat.mp4')
         sureler.append(fiyat_klip(fzp, desen, FIYAT_SAHNE, cp, max(6, int(FPS * 0.9))))
         klipler.append(cp)
+        if ortam is not None:
+            w = os.path.join(gecici, 'or_fiyat.wav'); sessiz(sureler[-1], w); ortam.append(w)
 
     sp = os.path.join(gecici, 'son.png'); son_kart(is_, fotolar[-1], logo, vurgu, ana).save(sp)
     bosp = os.path.join(gecici, 'bos.png'); bos().save(bosp)
@@ -553,6 +666,8 @@ def calis(is_adresi, gecici):
     gercek_son = toplam - (sum(sureler) - (len(sureler)) * gecis)
     sureler.append(sahne_klip(Image.open(sp), 'kart', max(1.2, gercek_son), cp, 0.03, 0, [], gecici, 'son'))
     klipler.append(cp)
+    if ortam is not None:
+        w = os.path.join(gecici, 'or_son.wav'); sessiz(sureler[-1], w); ortam.append(w)
 
     rozet = os.path.join(gecici, 'rozet.png'); rozet_katmani(g.get('ad', ''), logo).save(rozet)
     altyazilar = []
@@ -563,7 +678,7 @@ def calis(is_adresi, gecici):
     muzik = os.environ.get('MUZIK') or os.path.join(KOK, 'muzik.mp3')
     cikti = os.path.join(gecici, 'reels.mp4')
     birlestir(klipler, sureler, sb['gecisler'], gecis, ses, toplam, cikti, muzik if os.path.isfile(muzik) else None,
-              rozet, altyazilar, vurgu, sb['serit'], sb['efekt'])
+              rozet, altyazilar, vurgu, sb['serit'], sb['efekt'], ortam=ortam)
 
     # kapak: açılış sahnesi + kanca + rozet (Instagram ve YouTube kapağı için)
     kapak = tam_zemin(fotolar[0], W, H).crop((0, 0, W, H)).convert('RGBA')
