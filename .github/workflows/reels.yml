@@ -1,4 +1,3 @@
-# Galeri Asistanı · Araç Reels videosu hazırlar.
 name: reels
 
 on:
@@ -21,12 +20,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Araçlar
+      - name: Araclar
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg > /dev/null
           pip install --quiet pillow
-      - name: Videoyu hazırla ve gönder
+      - name: Videoyu hazirla ve gonder
         env:
           IS_ADRESI: ${{ github.event.client_payload.is }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
