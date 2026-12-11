@@ -113,12 +113,12 @@ def sahne_zemin(foto, w, h):
     oran = foto.width / foto.height
     if oran >= 0.8:                      # yatay ya da kareye yakın: tam genişlik, dikeyde ortada
         fw = w; fh = int(w / oran)
-        if fh > h * 0.62:
-            fh = int(h * 0.62); fw = int(fh * oran)
+        if fh > h * 0.55:
+            fh = int(h * 0.55); fw = int(fh * oran)
     else:                                # dikey fotoğraf: ekranı kaplasın
         return kapla(foto, w, h)
     on = foto.resize((fw, fh), Image.LANCZOS)
-    zemin.paste(on, ((w - fw) // 2, int(h * 0.40 - fh / 2)))
+    zemin.paste(on, ((w - fw) // 2, max(int(h * 0.12), int(h * 0.36 - fh / 2))))   # altyazıya yer kalsın
     return zemin
 
 
