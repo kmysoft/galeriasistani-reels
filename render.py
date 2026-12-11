@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """
-Galeri Asistanı · Araç Reels render (v3.91)
+Galeri Asistanı · Araç Reels render (v3.93, hareketli şablonlar)
 
 Galeri Asistanı işi repository_dispatch ile başlatır; client_payload.is = iş adresi (…/reels-is?t=KOD).
-  1. İş bilgisini ve fotoğrafları iş adresinden alır.
+  1. İş bilgisini, fotoğrafları ve logoyu iş adresinden alır.
   2. Seslendirmeyi Gemini TTS ile üretir (GEMINI_API_KEY gizli değişkeni).
-  3. 1080 × 1920, 30 fps, H.264 + AAC video hazırlar (ffmpeg): her fotoğraf yavaş yakınlaşma,
-     altyazı, galeri adı; sonda galeri kartı (logo, fiyat, telefon, vitrin adresi).
-  4. MP4'ü aynı adrese POST eder. Hata olursa hata metnini gönderir (galerici "yeniden dene" görür).
+  3. 1080 × 1920, 30 fps video hazırlar:
+       · açılış: dikkat çeken kısa cümle (kanca) satır satır belirir
+       · fotoğraflar: tam ekran kaydırma ya da kart görünümünde yakınlaşma, sahneler arası hareketli geçişler
+       · özellik kartları (yıl, km, yakıt, vites) sırayla kayarak gelir
+       · seslendirmeyle eş zamanlı, öne çıkan kelimesi renkli altyazı
+       · fiyat sahnesi (rakam sayarak gelir) ve galeri kartı (logo, telefon, vitrin adresi)
+       · galerinin kendi renkleri, üstte ilerleme çubuğu, geçişlerde hafif ses efekti
+  4. MP4'ü ve kapak görselini aynı adrese POST eder. Hata olursa hata metnini gönderir.
 
-Ortam değişkenleri: IS_ADRESI (zorunlu), GEMINI_API_KEY (zorunlu),
-  GEMINI_ADRES (test için), REELS_HIZLI=1 (test: küçük çözünürlük), MUZIK (isteğe bağlı müzik dosyası; varsayılan muzik.mp3 varsa).
-Yalnızca Python standart kütüphanesi + Pillow + ffmpeg gerekir.
+Ortam değişkenleri: IS_ADRESI, GEMINI_API_KEY (zorunlu) · GEMINI_ADRES (test), REELS_HIZLI=1 (küçük, hızlı deneme),
+MUZIK (isteğe bağlı müzik dosyası; varsayılan depodaki muzik.mp3).  Gerekenler: Python 3.9+, Pillow, ffmpeg.
 """
 import base64, io, json, math, os, re, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid, wave
 
@@ -22,10 +26,15 @@ HIZLI = os.environ.get('REELS_HIZLI') == '1'
 OLCEK = 0.25 if HIZLI else 1.0
 W, H = int(1080 * OLCEK) // 2 * 2, int(1920 * OLCEK) // 2 * 2
 FPS = 15 if HIZLI else 30
-GECIS = 0.4          # sahneler arası yumuşak geçiş (sn)
-SON_KART = 3.6       # galeri kartı süresi (sn)
-SAHNE_EN_AZ = 2.0
-YAKIN = 0.07         # sahne boyunca yakınlaşma oranı
+SON_KART = 3.4
+FIYAT_SAHNE = 2.4
+SAHNE_EN_AZ = 2.3
+
+SABLON = {
+    # gecisler: ffmpeg xfade adları, sırayla dönülür
+    'dinamik':   {'gecis': 0.35, 'gecisler': ['slideleft', 'smoothup', 'circleopen', 'slideright', 'zoomin', 'smoothleft'], 'yakin': 0.09, 'serit': False, 'efekt': True},
+    'sinematik': {'gecis': 0.6,  'gecisler': ['fade', 'fadeblack', 'dissolve'],                                       'yakin': 0.05, 'serit': True,  'efekt': False},
+}
 
 FONT_KALIN = [os.path.join(KOK, 'fonts', 'InterDisplay-ExtraBold.otf'), '/usr/share/fonts/opentype/inter/InterDisplay-ExtraBold.otf',
               '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf']
@@ -44,26 +53,23 @@ def px(v):
     return int(round(v * OLCEK))
 
 
+def renk(hexs, varsayilan=(214, 40, 40)):
+    m = re.fullmatch(r'#?([0-9a-fA-F]{6})', str(hexs or ''))
+    return tuple(int(m.group(1)[i:i + 2], 16) for i in (0, 2, 4)) if m else varsayilan
+
+
+def ustyazi(c):
+    """Renkli zeminde okunacak yazı rengi"""
+    l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    return (20, 22, 26) if l > 150 else (255, 255, 255)
+
+
 # ------------------------------------------------------------------ ağ
 
 def istek(url, veri=None, basliklar=None, zaman=60):
     r = urllib.request.Request(url, data=veri, headers=basliklar or {'User-Agent': 'galeri-reels/1'})
     with urllib.request.urlopen(r, timeout=zaman) as y:
         return y.read()
-
-
-def gonder(url, alanlar, dosya=None):
-    sinir = uuid.uuid4().hex
-    govde = io.BytesIO()
-    for k, v in alanlar.items():
-        govde.write(f'--{sinir}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
-    if dosya:
-        govde.write(f'--{sinir}\r\nContent-Disposition: form-data; name="video"; filename="reels.mp4"\r\nContent-Type: video/mp4\r\n\r\n'.encode())
-        with open(dosya, 'rb') as f:
-            govde.write(f.read())
-        govde.write(b'\r\n')
-    govde.write(f'--{sinir}--\r\n'.encode())
-    return istek(url, govde.getvalue(), {'Content-Type': f'multipart/form-data; boundary={sinir}', 'User-Agent': 'galeri-reels/1'}, 300)
 
 
 # ------------------------------------------------------------------ seslendirme
@@ -101,25 +107,86 @@ def seslendir(is_, hedef):
 
 # ------------------------------------------------------------------ görseller
 
-def kapla(img, w, h):
-    return ImageOps.fit(img, (w, h), Image.LANCZOS, centering=(0.5, 0.5))
+
+def gonder(url, alanlar, dosyalar=None):
+    """dosyalar: {alan: (yol, dosya adı, tür)}"""
+    sinir = uuid.uuid4().hex
+    govde = io.BytesIO()
+    for k, v in alanlar.items():
+        govde.write(f'--{sinir}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    for alan, (yol, ad, tur) in (dosyalar or {}).items():
+        govde.write(f'--{sinir}\r\nContent-Disposition: form-data; name="{alan}"; filename="{ad}"\r\nContent-Type: {tur}\r\n\r\n'.encode())
+        with open(yol, 'rb') as f:
+            govde.write(f.read())
+        govde.write(b'\r\n')
+    govde.write(f'--{sinir}--\r\n'.encode())
+    return istek(url, govde.getvalue(), {'Content-Type': f'multipart/form-data; boundary={sinir}', 'User-Agent': 'galeri-reels/2'}, 300)
 
 
-def sahne_zemin(foto, w, h):
-    """Bulanık, koyulaştırılmış fotoğraf zemin + ortada fotoğrafın tamamı (yatay araç fotoğrafları kesilmesin)."""
-    foto = ImageOps.exif_transpose(foto).convert('RGB')
+# ------------------------------------------------------------------ altyazı zamanlaması
+
+def altyazi_parcalari(metin, sure, bas=0.4):
+    """Seslendirmeyi 1–4 kelimelik parçalara böler; süreyi harf sayısına ve noktalama duraklarına göre dağıtır.
+    Döner: [(metin, başlangıç, bitiş, vurgulu_kelime_sirasi)]"""
+    kelimeler = metin.split()
+    parcalar, simdi = [], []
+    for k in kelimeler:
+        simdi.append(k)
+        uzun = sum(len(x) for x in simdi) + len(simdi) - 1
+        if re.search(r'[.!?…:;,]$', k) or len(simdi) >= 4 or uzun >= 18:
+            parcalar.append(simdi); simdi = []
+    if simdi:
+        parcalar.append(simdi)
+    agirlik = []
+    for p in parcalar:
+        a = sum(len(re.sub(r'\W', '', x)) for x in p) + 1.5 * len(p)
+        son = p[-1]
+        a += 7 if re.search(r'[.!?…]$', son) else 3.5 if re.search(r'[,;:]$', son) else 0
+        agirlik.append(a)
+    top = sum(agirlik) or 1
+    t, cikti = bas, []
+    for p, a in zip(parcalar, agirlik):
+        d = sure * a / top
+        # vurgu: rakam içeren kelime, yoksa en uzun kelime (5 harften uzunsa)
+        vur = next((i for i, x in enumerate(p) if re.search(r'\d', x)), None)
+        if vur is None:
+            uz = max(range(len(p)), key=lambda i: len(re.sub(r'\W', '', p[i])))
+            vur = uz if len(re.sub(r'\W', '', p[uz])) > 5 else None
+        cikti.append((' '.join(p), t, t + d, vur))
+        t += d
+    return cikti
+
+
+# ------------------------------------------------------------------ görseller
+
+def kapla(img, w, h, merkez=(0.5, 0.5)):
+    return ImageOps.fit(img, (w, h), Image.LANCZOS, centering=merkez)
+
+
+def kart_zemin(foto, w, h):
+    """Bulanık, koyulaştırılmış fotoğraf zemin + ortada fotoğrafın tamamı (yatay araç kesilmesin)."""
     zemin = kapla(foto, w // 4, h // 4).filter(ImageFilter.GaussianBlur(max(2, w // 60))).resize((w, h), Image.BILINEAR)
-    zemin = Image.blend(zemin, Image.new('RGB', (w, h), (12, 12, 14)), 0.45)
+    zemin = Image.blend(zemin, Image.new('RGB', (w, h), (12, 12, 14)), 0.5)
     oran = foto.width / foto.height
-    if oran >= 0.8:                      # yatay ya da kareye yakın: tam genişlik, dikeyde ortada
-        fw = w; fh = int(w / oran)
-        if fh > h * 0.55:
-            fh = int(h * 0.55); fw = int(fh * oran)
-    else:                                # dikey fotoğraf: ekranı kaplasın
+    if oran < 0.8:
         return kapla(foto, w, h)
+    fw = w; fh = int(w / oran)
+    if fh > h * 0.55:
+        fh = int(h * 0.55); fw = int(fh * oran)
     on = foto.resize((fw, fh), Image.LANCZOS)
-    zemin.paste(on, ((w - fw) // 2, max(int(h * 0.12), int(h * 0.36 - fh / 2))))   # altyazıya yer kalsın
-    return zemin
+    golge = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+    ImageDraw.Draw(golge).rounded_rectangle(((w - fw) // 2, int(h * 0.36 - fh / 2) + px(30), (w + fw) // 2, int(h * 0.36 + fh / 2) + px(30)), radius=px(30), fill=(0, 0, 0, 150))
+    zemin = zemin.convert('RGBA'); zemin.alpha_composite(golge.filter(ImageFilter.GaussianBlur(px(40))))
+    zemin.paste(on, ((w - fw) // 2, max(int(h * 0.12), int(h * 0.36 - fh / 2))))
+    return zemin.convert('RGB')
+
+
+def tam_zemin(foto, w, h, pay=1.0):
+    """Fotoğraf ekranı tamamen kaplar; yatay fotoğrafta sahne boyunca yana kaydırılır (genişlik > w)."""
+    yuk = int(h * 1.04)
+    gen = max(int(w * 1.08), int(foto.width * yuk / foto.height))
+    gen = min(gen, int(w * 2.6))                  # çok geniş panoramada kaydırma abartılı olmasın
+    return kapla(foto, gen, yuk)
 
 
 def satirla(metin, fnt, genislik, ciz):
@@ -135,97 +202,183 @@ def satirla(metin, fnt, genislik, ciz):
     return satirlar
 
 
-def golgeli_yazi(katman, xy, metin, fnt, renk=(255, 255, 255, 255), golge=0.55):
+def golge_yaz(katman, xy, metin, fnt, renk_=(255, 255, 255, 255), golge=0.6, cizgi=0, anchor='la'):
     g = Image.new('RGBA', katman.size, (0, 0, 0, 0))
-    ImageDraw.Draw(g).text((xy[0], xy[1] + px(3)), metin, font=fnt, fill=(0, 0, 0, int(255 * golge)))
-    g = g.filter(ImageFilter.GaussianBlur(px(6)))
-    katman.alpha_composite(g)
-    ImageDraw.Draw(katman).text(xy, metin, font=fnt, fill=renk)
+    ImageDraw.Draw(g).text((xy[0], xy[1] + px(4)), metin, font=fnt, fill=(0, 0, 0, int(255 * golge)), anchor=anchor)
+    katman.alpha_composite(g.filter(ImageFilter.GaussianBlur(px(7))))
+    ImageDraw.Draw(katman).text(xy, metin, font=fnt, fill=renk_, anchor=anchor,
+                                stroke_width=cizgi, stroke_fill=(0, 0, 0, 200) if cizgi else None)
 
 
-def ust_rozet(katman, galeri_ad, logo):
-    """Sol üstte galeri adı (ve logo): Instagram üst çubuğunun altında, her sahnede aynı."""
-    ciz = ImageDraw.Draw(katman)
+def bos():
+    return Image.new('RGBA', (W, H), (0, 0, 0, 0))
+
+
+def kirp_kutu(k):
+    """Katmanın dolu kısmı: (resim, x, y) — overlay daha az piksel taşısın"""
+    b = k.getbbox()
+    if not b:
+        return Image.new('RGBA', (2, 2), (0, 0, 0, 0)), 0, 0
+    return k.crop(b), b[0], b[1]
+
+
+def rozet_katmani(galeri_ad, logo):
+    """Sol üstte galeri adı ve logosu (her sahnede)"""
+    k = bos(); ciz = ImageDraw.Draw(k)
     f = font(FONT_ORTA, 34)
-    x, y = px(64), px(150)
-    yuk = px(76)
-    lw = 0
+    x, y, yuk = px(56), px(150), px(78)
+    lw = 0; lg = None
     if logo is not None:
-        lg = ImageOps.contain(logo.convert('RGBA'), (px(150), yuk - px(20)))
+        lg = ImageOps.contain(logo.convert('RGBA'), (px(160), yuk - px(22)))
         lw = lg.width + px(14)
     tw = int(ciz.textlength(galeri_ad, font=f)) if galeri_ad else 0
     if not (lw or tw):
-        return
-    ciz.rounded_rectangle((x, y, x + px(28) + lw + tw + px(4), y + yuk), radius=yuk // 2, fill=(255, 255, 255, 235))
-    if logo is not None:
-        katman.alpha_composite(lg, (x + px(18), y + (yuk - lg.height) // 2))
+        return k
+    sol = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(sol).rounded_rectangle((x, y + px(6), x + px(30) + lw + tw, y + yuk + px(6)), radius=yuk // 2, fill=(0, 0, 0, 90))
+    k.alpha_composite(sol.filter(ImageFilter.GaussianBlur(px(10))))
+    ciz.rounded_rectangle((x, y, x + px(30) + lw + tw, y + yuk), radius=yuk // 2, fill=(255, 255, 255, 240))
+    if lg is not None:
+        k.alpha_composite(lg, (x + px(18), y + (yuk - lg.height) // 2))
     if tw:
         ciz.text((x + px(16) + lw, y + yuk // 2), galeri_ad, font=f, fill=(20, 22, 26, 255), anchor='lm')
-
-
-def yazi_katmani(baslik, ust, alt, galeri_ad, logo):
-    """Sahnenin üzerindeki şeffaf katman: üstte galeri, altta (Instagram düğmelerinin üstünde) altyazı."""
-    k = Image.new('RGBA', (W, H), (0, 0, 0, 0))
-    ciz = ImageDraw.Draw(k)
-    sol, gen = px(64), W - px(64) - px(170)       # sağda Instagram düğmeleri için boşluk
-    y_alt = px(1500)                               # altta açıklama ve ses çubuğu alanı boş kalsın
-    blok = []
-    if ust:
-        blok.append((ust, font(FONT_ORTA, 40), (255, 255, 255, 230), px(10)))
-    if baslik:
-        fb = font(FONT_KALIN, 84)
-        for s in satirla(baslik, fb, gen, ciz)[:3]:
-            blok.append((s, fb, (255, 255, 255, 255), px(4)))
-    if alt:
-        blok.append((alt, font(FONT_ORTA, 40), (255, 255, 255, 230), 0))
-    if not blok:
-        ust_rozet(k, galeri_ad, logo)
-        return k
-    yukseklik = sum((ciz.textbbox((0, 0), m, font=f)[3] + ara) for m, f, _, ara in blok) + px(10) * (len(blok) - 1)
-    y = y_alt - yukseklik
-    # okunurluk için alttan yukarı hafif karartma
-    kar = Image.new('L', (1, 256))
-    for i in range(256):
-        kar.putpixel((0, i), int(170 * (i / 255) ** 1.6))
-    kar = kar.resize((W, H - (y - px(260))))
-    golge = Image.new('RGBA', kar.size, (0, 0, 0, 0)); golge.putalpha(kar)
-    k.alpha_composite(golge, (0, y - px(260)))
-    ust_rozet(k, galeri_ad, logo)
-    for m, f, renk, ara in blok:
-        golgeli_yazi(k, (sol, y), m, f, renk)
-        y += ciz.textbbox((0, 0), m, font=f)[3] + ara + px(10)
     return k
 
 
-def son_kart(is_, son_foto, logo):
+def etiket_png(metin, vurgu, yol):
+    """Sahne etiketi: vurgu renginde hap + kalın yazı (sol üst, rozetin altı)"""
+    f = font(FONT_KALIN, 50)
+    tmp = ImageDraw.Draw(Image.new('RGBA', (10, 10)))
+    tw = int(tmp.textlength(metin, font=f))
+    w, h = tw + px(64), px(92)
+    k = Image.new('RGBA', (w + px(20), h + px(20)), (0, 0, 0, 0))
+    ImageDraw.Draw(k).rounded_rectangle((0, px(8), w, h + px(8)), radius=px(18), fill=(0, 0, 0, 110))
+    k = k.filter(ImageFilter.GaussianBlur(px(8)))
+    ciz = ImageDraw.Draw(k)
+    ciz.rounded_rectangle((0, 0, w, h), radius=px(18), fill=vurgu + (255,))
+    ciz.text((px(32), h // 2), metin, font=f, fill=ustyazi(vurgu) + (255,), anchor='lm')
+    k.save(yol)
+    return k.size
+
+
+def kanca_pngleri(metin, vurgu, klasor):
+    """Açılış cümlesi: her satır ayrı PNG (sırayla kayarak gelir). Döner [(yol, x, y)]"""
+    f = font(FONT_KALIN, 112)
+    tmp = ImageDraw.Draw(Image.new('RGBA', (10, 10)))
+    satirlar = satirla(metin, f, W - px(150), tmp)[:3]
+    yuk = px(128)
+    y0 = int(H * 0.5) - len(satirlar) * yuk // 2 - px(40)
+    cikti = []
+    for i, s in enumerate(satirlar):
+        tw = int(tmp.textlength(s, font=f))
+        k = Image.new('RGBA', (tw + px(60), yuk + px(50)), (0, 0, 0, 0))
+        vurgulu = i == len(satirlar) - 1 and len(satirlar) > 1
+        if vurgulu:   # son satır renkli şeritte
+            ImageDraw.Draw(k).rounded_rectangle((px(6), px(10), tw + px(54), yuk + px(22)), radius=px(14), fill=vurgu + (255,))
+            ImageDraw.Draw(k).text((px(30), px(14)), s, font=f, fill=ustyazi(vurgu) + (255,))
+        else:
+            golge_yaz(k, (px(30), px(10)), s, f, golge=0.8)
+        yol = os.path.join(klasor, f'kanca{i}.png'); k.save(yol)
+        cikti.append((yol, (W - k.width) // 2, y0 + i * (yuk + px(12))))
+    return cikti
+
+
+def ozellik_pngleri(ozellikler, vurgu, klasor):
+    """Özellik kartları (2 × 2): etiket küçük, değer büyük. Döner [(yol, x, y)]"""
+    cikti = []
+    fe, fd = font(FONT_ORTA, 30), font(FONT_KALIN, 54)
+    kw, kh = px(440), px(150)
+    x0, y0 = (W - 2 * kw - px(24)) // 2, int(H * 0.50)
+    for i, (etk, deger) in enumerate(ozellikler[:4]):
+        k = Image.new('RGBA', (kw + px(24), kh + px(24)), (0, 0, 0, 0))
+        ImageDraw.Draw(k).rounded_rectangle((px(6), px(14), kw, kh + px(8)), radius=px(26), fill=(0, 0, 0, 120))
+        k = k.filter(ImageFilter.GaussianBlur(px(10)))
+        ciz = ImageDraw.Draw(k)
+        ciz.rounded_rectangle((0, 0, kw, kh), radius=px(26), fill=(255, 255, 255, 236))
+        ciz.rounded_rectangle((0, 0, px(12), kh), radius=px(6), fill=vurgu + (255,))
+        ciz.text((px(40), px(26)), str(etk), font=fe, fill=(95, 99, 108, 255))
+        ciz.text((px(40), px(66)), str(deger), font=fd, fill=(18, 20, 24, 255))
+        yol = os.path.join(klasor, f'oz{i}.png'); k.save(yol)
+        cikti.append((yol, x0 + (i % 2) * (kw + px(24)), y0 + (i // 2) * (kh + px(24))))
+    return cikti
+
+
+def altyazi_png(metin, vur, vurgu, yol):
+    f = font(FONT_KALIN, 76)
+    tmp = ImageDraw.Draw(Image.new('RGBA', (10, 10)))
+    kelimeler = metin.split()
+    satirlar = satirla(metin, f, W - px(160), tmp)[:2]
+    yuk = px(92)
+    k = Image.new('RGBA', (W, len(satirlar) * yuk + px(40)), (0, 0, 0, 0))
+    sira = 0
+    for si, s in enumerate(satirlar):
+        sk = s.split()
+        tw = tmp.textlength(s, font=f)
+        x = (W - tw) / 2
+        for kel in sk:
+            renk_ = vurgu + (255,) if vur is not None and sira == vur else (255, 255, 255, 255)
+            golge_yaz(k, (x, px(10) + si * yuk), kel, f, renk_=renk_, golge=0.85, cizgi=px(5))
+            x += tmp.textlength(kel + ' ', font=f)
+            sira += 1
+    k.save(yol)
+    return k.size
+
+
+def fiyat_kareleri(fiyat_yazi, vurgu, klasor, kare_sayisi):
+    """Fiyat sayarak gelir: rakamlar %72'den gerçeğe yükselir (yumuşak yavaşlama)."""
+    rakam = int(re.sub(r'\D', '', fiyat_yazi) or 0)
+    f = font(FONT_KALIN, 150)
+    fe = font(FONT_ORTA, 40)
+    yollar = []
+    for i in range(kare_sayisi):
+        p = i / max(1, kare_sayisi - 1)
+        e = 1 - (1 - p) ** 3
+        deger = int(rakam * (0.72 + 0.28 * e)) if i < kare_sayisi - 1 else rakam
+        if deger > 10000:
+            deger = deger // 1000 * 1000 if i < kare_sayisi - 1 else rakam
+        yazi = f"{deger:,}".replace(',', '.') + ' TL'
+        k = bos(); ciz = ImageDraw.Draw(k)
+        ciz.text((W // 2, int(H * 0.40)), 'Fiyatı', font=fe, fill=(255, 255, 255, 210), anchor='mm')
+        golge_yaz(k, (W // 2, int(H * 0.47)), yazi, f, golge=0.8, anchor='mm')
+        cizgi = int((W - px(300)) * e)
+        ciz.rounded_rectangle(((W - cizgi) // 2, int(H * 0.535), (W + cizgi) // 2, int(H * 0.535) + px(12)), radius=px(6), fill=vurgu + (255,))
+        yol = os.path.join(klasor, f'fiyat{i:03d}.png'); k.save(yol); yollar.append(yol)
+    return os.path.join(klasor, 'fiyat%03d.png')
+
+
+def son_kart(is_, son_foto, logo, vurgu, ana):
     g, a = is_.get('galeri', {}), is_.get('arac', {})
-    zemin = kapla(ImageOps.exif_transpose(son_foto).convert('RGB'), W // 6, H // 6).filter(ImageFilter.GaussianBlur(max(2, W // 90)))
-    zemin = Image.blend(zemin.resize((W, H), Image.BILINEAR), Image.new('RGB', (W, H), (14, 15, 18)), 0.72).convert('RGBA')
+    zemin = kapla(son_foto, W // 6, H // 6).filter(ImageFilter.GaussianBlur(max(2, W // 90)))
+    zemin = Image.blend(zemin.resize((W, H), Image.BILINEAR), Image.new('RGB', (W, H), tuple(max(0, c // 4) for c in ana)), 0.78).convert('RGBA')
     ciz = ImageDraw.Draw(zemin)
-    y = px(560)
+    y = px(470)
     if logo is not None:
-        lg = ImageOps.contain(logo.convert('RGBA'), (px(420), px(220)))
-        plaka = Image.new('RGBA', (lg.width + px(64), lg.height + px(48)), (0, 0, 0, 0))
-        ImageDraw.Draw(plaka).rounded_rectangle((0, 0, plaka.width - 1, plaka.height - 1), radius=px(28), fill=(255, 255, 255, 245))
-        plaka.alpha_composite(lg, (px(32), px(24)))
+        lg = ImageOps.contain(logo.convert('RGBA'), (px(440), px(230)))
+        plaka = Image.new('RGBA', (lg.width + px(70), lg.height + px(52)), (0, 0, 0, 0))
+        ImageDraw.Draw(plaka).rounded_rectangle((0, 0, plaka.width - 1, plaka.height - 1), radius=px(30), fill=(255, 255, 255, 245))
+        plaka.alpha_composite(lg, (px(35), px(26)))
         zemin.alpha_composite(plaka, ((W - plaka.width) // 2, y))
-        y += plaka.height + px(56)
-    fb = font(FONT_KALIN, 72)
+        y += plaka.height + px(60)
+    fb = font(FONT_KALIN, 76)
     for s in satirla(g.get('ad', ''), fb, W - px(160), ciz)[:2]:
-        ciz.text((W // 2, y), s, font=fb, fill=(255, 255, 255, 255), anchor='mt'); y += px(88)
-    y += px(24)
+        ciz.text((W // 2, y), s, font=fb, fill=(255, 255, 255, 255), anchor='mt'); y += px(92)
+    y += px(18)
     if a.get('baslik'):
-        ciz.text((W // 2, y), a['baslik'], font=font(FONT_ORTA, 42), fill=(255, 255, 255, 215), anchor='mt'); y += px(66)
+        ciz.text((W // 2, y), a['baslik'], font=font(FONT_ORTA, 42), fill=(255, 255, 255, 210), anchor='mt'); y += px(70)
     if a.get('fiyat'):
-        ff = font(FONT_KALIN, 60)
-        tw = ciz.textlength(a['fiyat'], font=ff)
-        ciz.rounded_rectangle((W // 2 - tw / 2 - px(36), y, W // 2 + tw / 2 + px(36), y + px(100)), radius=px(50), fill=(255, 255, 255, 255))
-        ciz.text((W // 2, y + px(50)), a['fiyat'], font=ff, fill=(16, 18, 22, 255), anchor='mm'); y += px(150)
+        ff = font(FONT_KALIN, 62); tw = ciz.textlength(a['fiyat'], font=ff)
+        ciz.rounded_rectangle((W // 2 - tw / 2 - px(40), y, W // 2 + tw / 2 + px(40), y + px(106)), radius=px(53), fill=(255, 255, 255, 255))
+        ciz.text((W // 2, y + px(53)), a['fiyat'], font=ff, fill=(16, 18, 22, 255), anchor='mm'); y += px(160)
     if g.get('telefon'):
-        ciz.text((W // 2, y), g['telefon'], font=font(FONT_KALIN, 64), fill=(255, 255, 255, 255), anchor='mt'); y += px(96)
+        ft = font(FONT_KALIN, 60); yazi = 'Ara: ' + g['telefon']; tw = ciz.textlength(yazi, font=ft)
+        ciz.rounded_rectangle((W // 2 - tw / 2 - px(50), y, W // 2 + tw / 2 + px(50), y + px(120)), radius=px(60), fill=vurgu + (255,))
+        ciz.text((W // 2, y + px(60)), yazi, font=ft, fill=ustyazi(vurgu) + (255,), anchor='mm'); y += px(170)
     if g.get('vitrin'):
         v = re.sub(r'^https?://(www\.)?', '', g['vitrin'])
-        ciz.text((W // 2, y), v, font=font(FONT_ORTA, 36), fill=(255, 255, 255, 190), anchor='mt')
+        fv = font(FONT_ORTA, 34)
+        while ciz.textlength(v, font=fv) > W - px(120) and len(v) > 20:
+            v = v[:-2]
+        ciz.text((W // 2, y), v, font=fv, fill=(255, 255, 255, 190), anchor='mt')
     return zemin.convert('RGB')
 
 
@@ -237,41 +390,99 @@ def ffmpeg(arg):
         raise RuntimeError('ffmpeg: ' + (p.stderr.strip().splitlines() or ['bilinmeyen hata'])[-1][:160])
 
 
-def sahne_klip(zemin_png, katman_png, sure, cikti, yon):
+def kayan(x, y, bas, sure=0.35, dx=0, dy=0):
+    """overlay için x/y ifadesi: bas anında (dx,dy) uzaktan yumuşakça yerine gelir"""
+    e = f"(1-pow(1-min(1,max(0,(t-{bas:.3f})/{sure})),3))"
+    return f"{x}+{dx}*(1-{e})", f"{y}+{dy}*(1-{e})"
+
+
+def sahne_klip(zemin, tur, sure, cikti, yakin, yon, katmanlar, gecici, ad):
+    """tur: 'tam' (yana kaydırma) | 'kart' (yakınlaşma). katmanlar: [(png, x, y, bas, dx, dy)] kayarak ve belirerek gelir"""
     n = max(2, int(round(sure * FPS)))
-    # zoompan titremesin diye kaynak 1,5 kat büyük çizilir; çıktı W × H
-    x = "iw/2-(iw/zoom/2)" if yon == 0 else f"(iw-iw/zoom)*(on/{n})"
-    z = f"1+{YAKIN}*on/{n}"
-    filtre = (f"[0:v]zoompan=z='{z}':x='{x}':y='ih/2-(ih/zoom/2)':d={n}:s={W}x{H}:fps={FPS},setsar=1[a];"
-              f"[1:v]format=rgba,fade=in:st=0.25:d=0.35:alpha=1[y];[a][y]overlay=0:0:format=auto,format=yuv420p[v]")
-    ffmpeg(['-loop', '1', '-framerate', str(FPS), '-t', f'{n / FPS:.3f}', '-i', zemin_png,
-            '-loop', '1', '-framerate', str(FPS), '-t', f'{n / FPS:.3f}', '-i', katman_png,
-            '-filter_complex', filtre, '-map', '[v]', '-frames:v', str(n), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-r', str(FPS), cikti])
+    zp = os.path.join(gecici, f'{ad}_z.png'); zemin.save(zp)
+    girdiler = ['-loop', '1', '-framerate', str(FPS), '-t', f'{n / FPS:.3f}', '-i', zp]
+    if tur == 'tam':
+        ileri = f"(iw-{W})*t/{n / FPS:.3f}"
+        x = ileri if yon == 0 else f"(iw-{W})-{ileri}"
+        f = f"[0:v]crop={W}:{H}:x='{x}':y='(ih-{H})/2',setsar=1,format=yuv420p[a0]"
+    else:
+        z = f"1+{yakin}*on/{n}"
+        f = f"[0:v]zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={n}:s={W}x{H}:fps={FPS},setsar=1,format=yuv420p[a0]"
+    son = '[a0]'
+    for i, (png, x, y, bas, dx, dy) in enumerate(katmanlar):
+        girdiler += ['-loop', '1', '-framerate', str(FPS), '-t', f'{n / FPS:.3f}', '-i', png]
+        xe, ye = kayan(x, y, bas, dx=dx, dy=dy)
+        f += f";[{i + 1}:v]format=rgba,fade=in:st={bas:.3f}:d=0.3:alpha=1[k{i}];{son}[k{i}]overlay=x='{xe}':y='{ye}':format=auto[a{i + 1}]"
+        son = f'[a{i + 1}]'
+    f += f";{son}format=yuv420p[v]"
+    ffmpeg(girdiler + ['-filter_complex', f, '-map', '[v]', '-frames:v', str(n), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '17', '-r', str(FPS), cikti])
     return n / FPS
 
 
-def birlestir(klipler, sureler, ses, toplam, cikti, muzik):
-    girdiler, filtre = [], []
+def fiyat_klip(zemin, desen, sure, cikti, kare_sayisi):
+    n = max(2, int(round(sure * FPS)))
+    girdiler = ['-loop', '1', '-framerate', str(FPS), '-t', f'{n / FPS:.3f}', '-i', zemin,
+                '-framerate', str(FPS), '-i', desen]
+    f = (f"[0:v]zoompan=z='1+0.04*on/{n}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={n}:s={W}x{H}:fps={FPS},setsar=1[a];"
+         f"[1:v]format=rgba,tpad=stop_mode=clone:stop_duration={sure},fade=in:st=0:d=0.25:alpha=1[f];"
+         f"[a][f]overlay=0:0:format=auto,format=yuv420p[v]")
+    ffmpeg(girdiler + ['-filter_complex', f, '-map', '[v]', '-frames:v', str(n), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '17', '-r', str(FPS), cikti])
+    return n / FPS
+
+
+def birlestir(klipler, sureler, gecisler, gecis, ses, toplam, cikti, muzik, rozet, altyazilar, vurgu, serit, efekt):
+    """Sahneleri geçişlerle birleştirir; rozet, ilerleme çubuğu, altyazılar ve ses burada eklenir."""
+    girdiler, f = [], []
     for k in klipler:
         girdiler += ['-i', k]
-    son, ofset = '[0:v]', 0.0
+    son, ofset, gecis_anlari = '[0:v]', 0.0, []
     for i in range(1, len(klipler)):
-        ofset += sureler[i - 1] - GECIS
-        etiket = f'[x{i}]'
-        filtre.append(f"{son}[{i}:v]xfade=transition=fade:duration={GECIS}:offset={ofset:.3f}{etiket}")
-        son = etiket
-    filtre.append(f"{son}format=yuv420p[v]")
-    si = len(klipler)
-    girdiler += ['-i', ses]
-    filtre.append(f"[{si}:a]aresample=48000,adelay=400|400,loudnorm=I=-15:TP=-1.5:LRA=9,apad,atrim=0:{toplam:.3f}[konusma]")
+        ofset += sureler[i - 1] - gecis
+        gecis_anlari.append(ofset)
+        f.append(f"{son}[{i}:v]xfade=transition={gecisler[(i - 1) % len(gecisler)]}:duration={gecis}:offset={ofset:.3f}[x{i}]")
+        son = f'[x{i}]'
+    ni = len(klipler)
+    # rozet (son karta kadar)
+    girdiler += ['-loop', '1', '-framerate', str(FPS), '-t', f'{toplam:.3f}', '-i', rozet]
+    rozet_bitis = toplam - SON_KART + gecis
+    f.append(f"[{ni}:v]format=rgba[roz];{son}[roz]overlay=0:0:enable='lt(t,{rozet_bitis:.3f})':format=auto[r0]")
+    son = '[r0]'; ni += 1
+    # sinematik: üst ve alt siyah şerit
+    if serit:
+        f.append(f"{son}drawbox=x=0:y=0:w=iw:h={px(110)}:color=black@1:t=fill,drawbox=x=0:y=ih-{px(110)}:w=iw:h={px(110)}:color=black@1:t=fill[s0]")
+        son = '[s0]'
+    # ilerleme çubuğu
+    hx = '0x%02X%02X%02X' % vurgu
+    f.append(f"{son}drawbox=x=0:y=0:w=iw:h={max(2, px(10))}:color=white@0.25:t=fill,"
+             f"drawbox=x=0:y=0:w='iw*t/{toplam:.3f}':h={max(2, px(10))}:color={hx}@1:t=fill[p0]")
+    son = '[p0]'
+    # altyazılar
+    for j, (png, a, b, yy) in enumerate(altyazilar):
+        girdiler += ['-loop', '1', '-framerate', str(FPS), '-t', f'{b - a + 0.05:.3f}', '-itsoffset', f'{a:.3f}', '-i', png]
+        xe, ye = kayan('0', str(yy), a, sure=0.14, dy=px(26))
+        f.append(f"[{ni}:v]format=rgba,fade=in:st={a:.3f}:d=0.1:alpha=1[t{j}];{son}[t{j}]overlay=x='{xe}':y='{ye}':eof_action=pass:repeatlast=0:enable='between(t,{a:.3f},{b:.3f})':format=auto[o{j}]")
+        son = f'[o{j}]'; ni += 1
+    f.append(f"{son}format=yuv420p[v]")
+    # ses: konuşma + geçiş efektleri + (varsa) müzik, konuşma sırasında müzik kısılır
+    girdiler += ['-i', ses]; si = ni; ni += 1
+    f.append(f"[{si}:a]aresample=48000,adelay=400|400,loudnorm=I=-15:TP=-1.5:LRA=9,apad,atrim=0:{toplam:.3f},asplit=2[konus][anahtar]")
+    karisim = ['[konus]']
+    if efekt and gecis_anlari:
+        for j, an in enumerate(gecis_anlari):
+            girdiler += ['-f', 'lavfi', '-t', '0.45', '-i', 'anoisesrc=c=pink:a=0.35:r=48000']
+            ms = max(0, int((an - 0.12) * 1000))
+            f.append(f"[{ni}:a]highpass=f=700,lowpass=f=7000,afade=t=in:d=0.18,afade=t=out:st=0.18:d=0.27,volume=0.22,adelay={ms}|{ms}[w{j}]")
+            karisim.append(f'[w{j}]'); ni += 1
     if muzik:
         girdiler += ['-stream_loop', '-1', '-i', muzik]
-        filtre.append(f"[{si + 1}:a]aresample=48000,volume=0.11,atrim=0:{toplam:.3f},afade=t=out:st={max(0, toplam - 1.5):.3f}:d=1.5[muzik];"
-                      f"[konusma][muzik]amix=inputs=2:duration=first:normalize=0[a]")
+        f.append(f"[{ni}:a]aresample=48000,volume=0.20,atrim=0:{toplam:.3f},afade=t=out:st={max(0, toplam - 1.8):.3f}:d=1.8[mz];"
+                 f"[mz][anahtar]sidechaincompress=threshold=0.04:ratio=8:attack=20:release=350[mzk]")
+        karisim.append('[mzk]'); ni += 1
     else:
-        filtre.append("[konusma]anull[a]")
-    ffmpeg(girdiler + ['-filter_complex', ';'.join(filtre), '-map', '[v]', '-map', '[a]', '-t', f'{toplam:.3f}',
-                       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p', '-r', str(FPS),
+        f.append("[anahtar]anullsink")
+    f.append(f"{''.join(karisim)}amix=inputs={len(karisim)}:duration=first:normalize=0,atrim=0:{toplam:.3f}[a]")
+    ffmpeg(girdiler + ['-filter_complex', ';'.join(f), '-map', '[v]', '-map', '[a]', '-t', f'{toplam:.3f}',
+                       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-r', str(FPS),
                        '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-movflags', '+faststart', cikti])
 
 
@@ -279,50 +490,89 @@ def birlestir(klipler, sureler, ses, toplam, cikti, muzik):
 
 def calis(is_adresi, gecici):
     is_ = json.loads(istek(is_adresi))['is']
-    fotolar = [Image.open(io.BytesIO(istek(urllib.parse.urljoin(is_adresi, u)))) for u in is_['fotolar']]
+    fotolar = [ImageOps.exif_transpose(Image.open(io.BytesIO(istek(urllib.parse.urljoin(is_adresi, u))))).convert('RGB') for u in is_['fotolar']]
     if len(fotolar) < 2:
         raise RuntimeError('fotoğraf yok')
     logo = None
     if is_.get('logo'):
         try:
             logo = Image.open(io.BytesIO(istek(urllib.parse.urljoin(is_adresi, is_['logo']))))
-        except Exception:  # noqa: BLE001  logo yoksa video yine hazırlanır
+        except Exception:  # noqa: BLE001
             logo = None
+    sb = SABLON.get(is_.get('sablon') or 'dinamik', SABLON['dinamik'])
+    rk = is_.get('renk') or {}
+    vurgu, ana = renk(rk.get('vurgu')), renk(rk.get('ana'), (20, 24, 32))
+    g, a = is_.get('galeri', {}), is_.get('arac', {})
 
     ses = os.path.join(gecici, 'ses.wav')
     konusma = seslendir(is_, ses)
 
     n = len(fotolar)
-    toplam = max(konusma + 0.4 + 0.5, n * SAHNE_EN_AZ + SON_KART - n * GECIS)
-    sahne = (toplam - SON_KART + n * GECIS) / n
-    g, a = is_.get('galeri', {}), is_.get('arac', {})
+    fiyat_var = bool(a.get('fiyat'))
+    gecis = sb['gecis']
+    parca = n + (1 if fiyat_var else 0) + 1
+    sabit = (FIYAT_SAHNE if fiyat_var else 0) + SON_KART
+    toplam = max(konusma + 0.4 + 0.7, n * SAHNE_EN_AZ + sabit - (parca - 1) * gecis)
+    sahne = (toplam - sabit + (parca - 1) * gecis) / n
     basliklar = (is_.get('basliklar') or []) + [''] * n
 
     klipler, sureler = [], []
     for i, foto in enumerate(fotolar):
-        zw, zh = int(W * 1.5) // 2 * 2, int(H * 1.5) // 2 * 2
-        zp = os.path.join(gecici, f'z{i}.png'); kp = os.path.join(gecici, f'k{i}.png')
-        sahne_zemin(foto, zw, zh).save(zp)
-        if i == 0:
-            katman = yazi_katmani(a.get('baslik', ''), None, ' · '.join(x for x in [a.get('ozet'), a.get('fiyat')] if x), g.get('ad', ''), logo)
+        tur = 'tam' if (i % 2 == 0 or sb['serit']) else 'kart'
+        if tur == 'tam':
+            zemin = tam_zemin(foto, W, H)
+            zemin = Image.blend(zemin, Image.new('RGB', zemin.size, (0, 0, 0)), 0.12)
         else:
-            katman = yazi_katmani(basliklar[i], None, None, g.get('ad', ''), logo)
-        katman.save(kp)
+            zemin = kart_zemin(foto, int(W * 1.4) // 2 * 2, int(H * 1.4) // 2 * 2)
+        katmanlar = []
+        if i == 0 and (is_.get('kanca') or '').strip():
+            for j, (yol, x, y) in enumerate(kanca_pngleri(is_['kanca'].strip(), vurgu, gecici)):
+                katmanlar.append((yol, x, y, 0.15 + 0.22 * j, 0, px(60)))
+        elif basliklar[i].strip():
+            yol = os.path.join(gecici, f'etk{i}.png'); etiket_png(basliklar[i].strip(), vurgu, yol)
+            katmanlar.append((yol, px(56), px(262), 0.25, -px(80), 0))
+        if i == 1 or (n == 1 and i == 0):
+            for j, (yol, x, y) in enumerate(ozellik_pngleri(a.get('ozellikler') or [], vurgu, gecici)):
+                katmanlar.append((yol, x, y, 0.45 + 0.14 * j, 0, px(70)))
         cp = os.path.join(gecici, f'c{i}.mp4')
-        sureler.append(sahne_klip(zp, kp, sahne, cp, i % 2))
+        sureler.append(sahne_klip(zemin, tur, sahne, cp, sb['yakin'], i % 2, katmanlar, gecici, f's{i}'))
         klipler.append(cp)
-    sp = os.path.join(gecici, 'son.png')
-    son_kart(is_, fotolar[-1], logo).save(sp)
-    bos = os.path.join(gecici, 'bos.png'); Image.new('RGBA', (W, H), (0, 0, 0, 0)).save(bos)
+
+    if fiyat_var:
+        fz = kapla(fotolar[0], W, H).filter(ImageFilter.GaussianBlur(px(18)))
+        fz = Image.blend(fz, Image.new('RGB', (W, H), tuple(max(0, c // 4) for c in ana)), 0.72)
+        fzp = os.path.join(gecici, 'fz.png'); fz.save(fzp)
+        desen = fiyat_kareleri(a['fiyat'], vurgu, gecici, max(6, int(FPS * 0.9)))
+        cp = os.path.join(gecici, 'cfiyat.mp4')
+        sureler.append(fiyat_klip(fzp, desen, FIYAT_SAHNE, cp, max(6, int(FPS * 0.9))))
+        klipler.append(cp)
+
+    sp = os.path.join(gecici, 'son.png'); son_kart(is_, fotolar[-1], logo, vurgu, ana).save(sp)
+    bosp = os.path.join(gecici, 'bos.png'); bos().save(bosp)
     cp = os.path.join(gecici, 'cson.mp4')
-    gercek_son = toplam - (sum(sureler) - n * GECIS)
-    sureler.append(sahne_klip(sp, bos, max(1.0, gercek_son), cp, 0))
+    gercek_son = toplam - (sum(sureler) - (len(sureler)) * gecis)
+    sureler.append(sahne_klip(Image.open(sp), 'kart', max(1.2, gercek_son), cp, 0.03, 0, [], gecici, 'son'))
     klipler.append(cp)
+
+    rozet = os.path.join(gecici, 'rozet.png'); rozet_katmani(g.get('ad', ''), logo).save(rozet)
+    altyazilar = []
+    for j, (m, a0, b0, vur) in enumerate(altyazi_parcalari(is_['metin'], konusma)):
+        yol = os.path.join(gecici, f'alt{j}.png'); _, hh = altyazi_png(m, vur, vurgu, yol)
+        altyazilar.append((yol, a0, min(b0, toplam - 0.05), int(H * 0.74) - hh // 2))
 
     muzik = os.environ.get('MUZIK') or os.path.join(KOK, 'muzik.mp3')
     cikti = os.path.join(gecici, 'reels.mp4')
-    birlestir(klipler, sureler, ses, toplam, cikti, muzik if os.path.isfile(muzik) else None)
-    return cikti, toplam
+    birlestir(klipler, sureler, sb['gecisler'], gecis, ses, toplam, cikti, muzik if os.path.isfile(muzik) else None,
+              rozet, altyazilar, vurgu, sb['serit'], sb['efekt'])
+
+    # kapak: açılış sahnesi + kanca + rozet (Instagram ve YouTube kapağı için)
+    kapak = tam_zemin(fotolar[0], W, H).crop((0, 0, W, H)).convert('RGBA')
+    kapak = Image.blend(kapak, Image.new('RGBA', (W, H), (0, 0, 0, 255)), 0.15)
+    kapak.alpha_composite(Image.open(rozet))
+    for yol, x, y in kanca_pngleri((is_.get('kanca') or a.get('baslik') or '').strip() or ' ', vurgu, gecici):
+        kapak.alpha_composite(Image.open(yol), (x, y))
+    kapak_yol = os.path.join(gecici, 'kapak.jpg'); kapak.convert('RGB').save(kapak_yol, quality=86)
+    return cikti, toplam, kapak_yol
 
 
 def main():
@@ -334,8 +584,8 @@ def main():
     bas = time.time()
     with tempfile.TemporaryDirectory() as gecici:
         try:
-            cikti, sure = calis(is_adresi, gecici)
-            gonder(is_adresi, {'sure': f'{sure:.1f}'}, cikti)
+            cikti, sure, kapak = calis(is_adresi, gecici)
+            gonder(is_adresi, {'sure': f'{sure:.1f}'}, {'video': (cikti, 'reels.mp4', 'video/mp4'), 'kapak': (kapak, 'kapak.jpg', 'image/jpeg')})
             print(f'Video gönderildi: {sure:.1f} sn, {os.path.getsize(cikti) / 1e6:.1f} MB, {time.time() - bas:.0f} sn sürdü')
             return 0
         except Exception as e:  # noqa: BLE001
