@@ -1,1 +1,33 @@
+# Galeri Asistanı · Araç Reels videosu hazırlar.
+name: reels
 
+on:
+  repository_dispatch:
+    types: [reels]
+
+concurrency:
+  group: reels-${{ github.event.client_payload.no }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Araçlar
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg > /dev/null
+          pip install --quiet pillow
+      - name: Videoyu hazırla ve gönder
+        env:
+          IS_ADRESI: ${{ github.event.client_payload.is }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python render.py
