@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Galeri Asistanı · Araç Reels render (v3.93, hareketli şablonlar)
+Galeri Asistanı · Araç Reels render (v3.97.3, hareketli şablonlar, sesle eşleşen altyazı)
 
 Galeri Asistanı işi repository_dispatch ile başlatır; client_payload.is = iş adresi (…/reels-is?t=KOD).
   1. İş bilgisini, fotoğrafları ve logoyu iş adresinden alır.
@@ -125,35 +125,150 @@ def gonder(url, alanlar, dosyalar=None):
 
 # ------------------------------------------------------------------ altyazı zamanlaması
 
-def altyazi_parcalari(metin, sure, bas=0.4):
-    """Seslendirmeyi 1–4 kelimelik parçalara böler; süreyi harf sayısına ve noktalama duraklarına göre dağıtır.
+# ------------------------------------------------------------------ altyazı zamanlaması
+# Seslendirme hızı sabit değil: cümle aralarında duraklar, başta ve sonda sessizlik var, "1.250.000 TL" yazıda kısa ama
+# okunuşu uzun. Eski yöntem süreyi harf sayısına göre dağıttığı için yazılar sesin önüne geçiyordu. Şimdi:
+#   1) ffmpeg silencedetect ile sesin gerçekten konuşulan aralıkları bulunur (sessizlikte altyazı ilerlemez),
+#   2) her kelimenin okunuş uzunluğu hece sayısıyla tahmin edilir (sayılar, TL, km, % okunuşlarıyla açılır),
+#   3) noktalama sonrası duraklar bulunan sessizliklere oturtulur.
+
+BIRLER = ['', 'bir', 'iki', 'üç', 'dört', 'beş', 'altı', 'yedi', 'sekiz', 'dokuz']
+ONLAR = ['', 'on', 'yirmi', 'otuz', 'kırk', 'elli', 'altmış', 'yetmiş', 'seksen', 'doksan']
+
+
+def sayi_oku(n):
+    """Tam sayının Türkçe okunuşu (1250000 → 'bir milyon iki yüz elli bin')."""
+    if n == 0:
+        return 'sıfır'
+    parcalar = []
+    for deger, ad in ((10 ** 9, 'milyar'), (10 ** 6, 'milyon'), (1000, 'bin'), (1, '')):
+        k, n = divmod(n, deger)
+        if not k:
+            continue
+        y, kalan = divmod(k, 100)
+        o, b = divmod(kalan, 10)
+        uc = ((BIRLER[y] + ' ' if y > 1 else '') + ('yüz ' if y else '') + ONLAR[o] + ' ' + BIRLER[b]).split()
+        if ad == 'bin' and k == 1:
+            uc = []
+        parcalar += uc + ([ad] if ad else [])
+    return ' '.join(parcalar)
+
+
+KISALTMA = {'tl': 'lira', 'km': 'kilometre', 'hp': 'beygir', 'bg': 'beygir', 'cc': 'santimetreküp', 'dsg': 'de se ge',
+            'tdi': 'te de i', 'tsi': 'te se i', 'cvt': 'ce ve te', 'abs': 'a be se', 'suv': 'es yu vi'}
+
+
+def okunus(kelime):
+    """Kelimenin okunduğu hâli (yalnızca süre tahmini için)."""
+    k = kelime.lower().strip('"\'“”‘’()[]')
+    k = re.sub(r'[.!?…:;,]+$', '', k)
+    cikti = []
+    for p in re.findall(r'%|\d[\d.]*(?:,\d+)?|[^\W\d_]+', k):
+        if p == '%':
+            cikti.append('yüzde')
+        elif p[0].isdigit():
+            tam, _, kesir = p.partition(',')
+            if re.fullmatch(r'\d{1,3}(\.\d{3})+', tam):
+                tam = tam.replace('.', '')
+            elif '.' in tam:                       # 1.6 gibi: "bir nokta altı"
+                a, _, b = tam.partition('.')
+                cikti += [sayi_oku(int(a or 0)), 'nokta', sayi_oku(int(b or 0))]
+                continue
+            cikti.append(sayi_oku(int(tam[:15] or 0)))
+            if kesir:
+                cikti += ['virgül', sayi_oku(int(kesir[:6]))]
+        else:
+            cikti.append(KISALTMA.get(p, p))
+    return ' '.join(cikti) or k
+
+
+def hece(kelime):
+    return max(1, len(re.findall(r'[aeıioöuüâîû]', okunus(kelime))))
+
+
+def konusma_araliklari(wav, sure):
+    """Sesin konuşulan aralıkları [(bas, bit)]; bulunamazsa tamamı."""
+    try:
+        e = subprocess.run(['ffmpeg', '-hide_banner', '-nostats', '-i', wav, '-af', 'silencedetect=noise=-38dB:d=0.14', '-f', 'null', '-'],
+                           capture_output=True, text=True, timeout=60).stderr
+    except Exception:  # noqa: BLE001
+        return [(0.0, sure)]
+    sessiz, bas = [], None
+    for m in re.finditer(r'silence_(start|end): ([\d.]+)', e):
+        if m.group(1) == 'start':
+            bas = float(m.group(2))
+        elif bas is not None:
+            sessiz.append((bas, float(m.group(2)))); bas = None
+    if bas is not None:
+        sessiz.append((bas, sure))
+    aralik, t = [], 0.0
+    for a, b in sessiz:
+        if a - t > 0.05:
+            aralik.append((t, a))
+        t = max(t, b)
+    if sure - t > 0.05:
+        aralik.append((t, sure))
+    return aralik or [(0.0, sure)]
+
+
+def kelime_zamanlari(kelimeler, aralik):
+    """Her kelimenin başlangıç ve bitişi. Kelimeler konuşma aralıklarına hece ağırlığıyla yayılır;
+    noktalamada biten kelimeden sonraki kelime, yakındaki bir sessizliğin bitişine (yeni nefese) oturtulur."""
+    agirlik = [hece(k) + 0.6 for k in kelimeler]
+    durak = [bool(re.search(r'[.!?…:;,]["”’)]*$', k)) for k in kelimeler]
+    konus = sum(b - a for a, b in aralik) or 1.0
+    top = sum(agirlik) or 1.0
+
+    def gercek(z):                              # konuşma süresindeki z noktası → gerçek zaman (sessizlikler atlanır)
+        for a, b in aralik:
+            if z <= b - a:
+                return a + z
+            z -= b - a
+        return aralik[-1][1]
+
+    bas_l, z = [], 0.0
+    for w in agirlik:
+        bas_l.append(gercek(z)); z += konus * w / top
+    yeni_nefes = [a for a, _ in aralik]          # konuşmanın yeniden başladığı anlar
+    for i in range(1, len(kelimeler)):
+        if durak[i - 1]:
+            yakin = min(yeni_nefes, key=lambda x: abs(x - bas_l[i]))
+            if abs(yakin - bas_l[i]) < 0.9:
+                bas_l[i] = yakin
+    for i in range(1, len(bas_l)):                # sıralı kalsın
+        bas_l[i] = max(bas_l[i], bas_l[i - 1] + 0.05)
+    bit_l = bas_l[1:] + [aralik[-1][1]]
+    return list(zip(bas_l, bit_l))
+
+
+def altyazi_parcalari(metin, sure, bas=0.4, wav=None):
+    """Seslendirmeyi 1–4 kelimelik parçalara böler ve her parçayı kendi kelimelerinin okunduğu ana yerleştirir.
     Döner: [(metin, başlangıç, bitiş, vurgulu_kelime_sirasi)]"""
     kelimeler = metin.split()
+    if not kelimeler:
+        return []
     parcalar, simdi = [], []
-    for k in kelimeler:
-        simdi.append(k)
-        uzun = sum(len(x) for x in simdi) + len(simdi) - 1
-        if re.search(r'[.!?…:;,]$', k) or len(simdi) >= 4 or uzun >= 18:
+    for i, k in enumerate(kelimeler):
+        simdi.append(i)
+        uzun = sum(len(kelimeler[x]) for x in simdi) + len(simdi) - 1
+        if re.search(r'[.!?…:;,]["”’)]*$', k) or len(simdi) >= 4 or uzun >= 18:
             parcalar.append(simdi); simdi = []
     if simdi:
         parcalar.append(simdi)
-    agirlik = []
-    for p in parcalar:
-        a = sum(len(re.sub(r'\W', '', x)) for x in p) + 1.5 * len(p)
-        son = p[-1]
-        a += 7 if re.search(r'[.!?…]$', son) else 3.5 if re.search(r'[,;:]$', son) else 0
-        agirlik.append(a)
-    top = sum(agirlik) or 1
-    t, cikti = bas, []
-    for p, a in zip(parcalar, agirlik):
-        d = sure * a / top
+    aralik = konusma_araliklari(wav, sure) if wav else [(0.0, sure)]
+    zaman = kelime_zamanlari(kelimeler, aralik)
+    cikti = []
+    for j, p in enumerate(parcalar):
+        a = zaman[p[0]][0]
+        b = zaman[parcalar[j + 1][0]][0] if j + 1 < len(parcalar) else zaman[p[-1]][1]
+        sozcuk = [kelimeler[i] for i in p]
         # vurgu: rakam içeren kelime, yoksa en uzun kelime (5 harften uzunsa)
-        vur = next((i for i, x in enumerate(p) if re.search(r'\d', x)), None)
+        vur = next((i for i, x in enumerate(sozcuk) if re.search(r'\d', x)), None)
         if vur is None:
-            uz = max(range(len(p)), key=lambda i: len(re.sub(r'\W', '', p[i])))
-            vur = uz if len(re.sub(r'\W', '', p[uz])) > 5 else None
-        cikti.append((' '.join(p), t, t + d, vur))
-        t += d
+            uz = max(range(len(sozcuk)), key=lambda i: len(re.sub(r'\W', '', sozcuk[i])))
+            vur = uz if len(re.sub(r'\W', '', sozcuk[uz])) > 5 else None
+        # yazı sesten bir an önce belirsin (okuma payı), ama kelime söylenmeden en fazla 0.08 sn önce
+        cikti.append((' '.join(sozcuk), bas + max(0.0, a - 0.08), bas + b, vur))
     return cikti
 
 
@@ -671,7 +786,7 @@ def calis(is_adresi, gecici):
 
     rozet = os.path.join(gecici, 'rozet.png'); rozet_katmani(g.get('ad', ''), logo).save(rozet)
     altyazilar = []
-    for j, (m, a0, b0, vur) in enumerate(altyazi_parcalari(is_['metin'], konusma)):
+    for j, (m, a0, b0, vur) in enumerate(altyazi_parcalari(is_['metin'], konusma, wav=ses)):
         yol = os.path.join(gecici, f'alt{j}.png'); _, hh = altyazi_png(m, vur, vurgu, yol)
         altyazilar.append((yol, a0, min(b0, toplam - 0.05), int(H * 0.74) - hh // 2))
 
