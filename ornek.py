@@ -17,13 +17,16 @@ ADRES = 'https://generativelanguage.googleapis.com/v1beta/models/{}:generateCont
 GALERI = {'ad': 'Örnek Otomotiv', 'telefon': '', 'vitrin': 'galeriasistani.com/vitrin'}
 ORTAK = ('Photorealistic vertical 9:16 smartphone photo taken at a Turkish used car dealership (oto galeri) lot, '
          'other cars for sale softly blurred in the background, natural daylight, clean and professional. '
-         'The car is a generic, unbranded model: no brand logos, no badges, no emblems, no readable text anywhere, '
-         'license plate blank white with no characters. ')
+         'The car is a FICTIONAL design that must not resemble any existing manufacturer or model (no recognizable grille, '
+         'headlight or body shape of a real brand); realistic, believable, modern. No brand logos, badges or emblems, '
+         'license plate blank white with no characters. No people, no hands, no phones in the frame. ')
 ACILAR = [
     'Front three-quarter view of the car, full car visible, lower third of the frame free.',
-    'Same exact car, same color and same dealership, side profile view, full car visible.',
-    'Same exact car, interior photo from the back seat towards the dashboard and steering wheel, clean, no screens showing text.',
-    'Same exact car, same dealership, rear three-quarter view, full car visible.',
+    'NEW photo of the exact same car from a DIFFERENT camera position: the camera stands at the car\'s left side, '
+    'perpendicular to it, showing the full side profile (both wheels on the same side). Do not repeat the front view.',
+    'NEW photo inside the exact same car: from the back seat looking at the dashboard, steering wheel and center console, '
+    'screens dark or showing simple graphics without text.',
+    'NEW photo of the exact same car from BEHIND: rear three-quarter view showing the tail lights and trunk, full car visible.',
 ]
 
 ARACLAR = [
