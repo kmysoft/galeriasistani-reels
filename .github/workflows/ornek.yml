@@ -27,10 +27,12 @@ jobs:
         with:
           python-version: '3.12'
       - name: Araclar
+        timeout-minutes: 6
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg > /dev/null
-          pip install --quiet pillow
+          pip install --quiet pillow imageio-ffmpeg
+          F=$(python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())")
+          sudo ln -sf "$F" /usr/local/bin/ffmpeg
+          ffmpeg -hide_banner -filters 2>/dev/null | grep -cE ' (xfade|loudnorm|drawbox) ' 
       - name: Ornek videolar
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
