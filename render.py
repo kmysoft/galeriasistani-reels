@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Galeri Asistanı · Araç Reels render (v3.97.3, hareketli şablonlar, sesle eşleşen altyazı)
+Galeri Asistanı · Araç Reels render (v3.103: seslendirmesiz mod ve yerel örnek işler; v3.97.3 sesle eşleşen altyazı)
 
 Galeri Asistanı işi repository_dispatch ile başlatır; client_payload.is = iş adresi (…/reels-is?t=KOD).
   1. İş bilgisini, fotoğrafları ve logoyu iş adresinden alır.
@@ -687,8 +687,20 @@ def video_bolumleri(kaynaklar, adet, uzun):
 
 # ------------------------------------------------------------------ ana akış
 
+def kaynak_oku(is_adresi, u):
+    """İş adresine göreli dosya; yerel işte (IS_DOSYA) dosya yolu"""
+    if not is_adresi.startswith(('http://', 'https://')):
+        with open(os.path.join(os.path.dirname(is_adresi), u), 'rb') as f:
+            return f.read()
+    return istek(urllib.parse.urljoin(is_adresi, u))
+
+
 def calis(is_adresi, gecici):
-    is_ = json.loads(istek(is_adresi))['is']
+    if not is_adresi.startswith(('http://', 'https://')):
+        with open(is_adresi, encoding='utf-8') as f:
+            is_ = json.load(f)['is']
+    else:
+        is_ = json.loads(istek(is_adresi))['is']
     kaynaklar = []
     if is_.get('kaynak') == 'video':
         for i, u in enumerate(is_.get('videolar') or []):
@@ -700,13 +712,13 @@ def calis(is_adresi, gecici):
             raise RuntimeError('video yok')
         fotolar = [k['kare'] for k in kaynaklar]
     else:
-        fotolar = [ImageOps.exif_transpose(Image.open(io.BytesIO(istek(urllib.parse.urljoin(is_adresi, u))))).convert('RGB') for u in is_['fotolar']]
+        fotolar = [ImageOps.exif_transpose(Image.open(io.BytesIO(kaynak_oku(is_adresi, u)))).convert('RGB') for u in is_['fotolar']]
         if len(fotolar) < 2:
             raise RuntimeError('fotoğraf yok')
     logo = None
     if is_.get('logo'):
         try:
-            logo = Image.open(io.BytesIO(istek(urllib.parse.urljoin(is_adresi, is_['logo']))))
+            logo = Image.open(io.BytesIO(kaynak_oku(is_adresi, is_['logo'])))
         except Exception:  # noqa: BLE001
             logo = None
     sb = SABLON.get(is_.get('sablon') or 'dinamik', SABLON['dinamik'])
@@ -715,7 +727,12 @@ def calis(is_adresi, gecici):
     g, a = is_.get('galeri', {}), is_.get('arac', {})
 
     ses = os.path.join(gecici, 'ses.wav')
-    konusma = seslendir(is_, ses)
+    sesli = str(is_.get('seslendirme', 1)) not in ('0', 'False', 'false', '')
+    if sesli:
+        konusma = seslendir(is_, ses)
+    else:   # v3.103 seslendirmesiz (Vitrin paketi): altyazı metnin uzunluğuna göre akar, ses yok (müzik Instagram'da eklenir)
+        konusma = max(len(fotolar) * 2.4, min(24.0, len(is_.get('metin', '').split()) * 0.42))
+        sessiz(konusma + 1.2, ses)
 
     fiyat_var = bool(a.get('fiyat'))
     gecis = sb['gecis']
@@ -786,7 +803,7 @@ def calis(is_adresi, gecici):
 
     rozet = os.path.join(gecici, 'rozet.png'); rozet_katmani(g.get('ad', ''), logo).save(rozet)
     altyazilar = []
-    for j, (m, a0, b0, vur) in enumerate(altyazi_parcalari(is_['metin'], konusma, wav=ses)):
+    for j, (m, a0, b0, vur) in enumerate(altyazi_parcalari(is_['metin'], konusma, wav=ses if sesli else None)):
         yol = os.path.join(gecici, f'alt{j}.png'); _, hh = altyazi_png(m, vur, vurgu, yol)
         altyazilar.append((yol, a0, min(b0, toplam - 0.05), int(H * 0.74) - hh // 2))
 
@@ -806,6 +823,15 @@ def calis(is_adresi, gecici):
 
 
 def main():
+    if os.environ.get('IS_DOSYA'):   # yerel iş (örnek videolar): sonuç CIKTI_KLASOR'e yazılır
+        import shutil
+        klasor = os.environ.get('CIKTI_KLASOR', 'cikti'); os.makedirs(klasor, exist_ok=True)
+        ad = os.path.splitext(os.path.basename(os.environ['IS_DOSYA']))[0]
+        with tempfile.TemporaryDirectory() as gecici:
+            cikti, sure, kapak = calis(os.path.abspath(os.environ['IS_DOSYA']), gecici)
+            shutil.copy(cikti, os.path.join(klasor, ad + '.mp4')); shutil.copy(kapak, os.path.join(klasor, ad + '.jpg'))
+            print(f'{ad}: {sure:.1f} sn')
+        return 0
     is_adresi = os.environ.get('IS_ADRESI', '').strip()
     if not is_adresi.startswith(('http://', 'https://')):
         print('IS_ADRESI eksik', file=sys.stderr); return 2

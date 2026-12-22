@@ -1,0 +1,45 @@
+# Tanıtım sitesi için örnek Reels: uydurma araçlar ve galeri, görseller Gemini ile üretilir (ornek.py).
+# Actions → "ornek" → Run workflow. Çıktılar işin "ornek-reels" ekinde (artifact) iner.
+name: ornek
+
+on:
+  workflow_dispatch:
+    inputs:
+      sadece:
+        description: 'Yalnızca bu araç (suv / hatchback / sedan); boşsa hepsi'
+        required: false
+        default: ''
+      model:
+        description: 'Görsel modeli (virgüllü yedek listesi); boşsa varsayılan'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  ornek:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Araclar
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg > /dev/null
+          pip install --quiet pillow
+      - name: Ornek videolar
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SADECE: ${{ inputs.sadece }}
+          GORSEL_MODEL: ${{ inputs.model }}
+        run: python ornek.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ornek-reels
+          path: cikti/
+          if-no-files-found: warn
